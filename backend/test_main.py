@@ -133,3 +133,34 @@ def test_api_hindi_query():
     assert r.status_code == 200
     body = r.json()
     assert body["citations"], "no citations for Hindi query"
+
+
+def test_answer_cache_hits_on_repeat_ask():
+    from fastapi.testclient import TestClient
+
+    import main
+
+    client = TestClient(main.app)
+    q = {"question": "Cache test: trademark for my Ayurvedic brand name?", "lang": "en"}
+    r1 = client.post("/ask", json=q).json()
+    r2 = client.post("/ask", json=q).json()
+    assert r1["cached"] is False
+    assert r2["cached"] is True
+    assert r2["answer_en"] == r1["answer_en"]
+    assert r2["latency_ms"] <= r1["latency_ms"]
+
+
+def test_settings_env_overrides():
+    import os
+
+    from config import Settings, _split_origins
+
+    s = Settings()
+    assert "http://localhost:3000" in s.cors_origins
+    assert s.groq_model == "llama-3.1-8b-instant"
+    assert s.max_clauses_returned == 6
+    # origins parser handles empty/dirty input
+    assert _split_origins(" a.com , b.com ,") == ["a.com", "b.com"]
+    os.environ["MAX_CLAUSES_RETURNED"] = "3"
+    assert Settings().max_clauses_returned == 3
+    del os.environ["MAX_CLAUSES_RETURNED"]

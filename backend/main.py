@@ -4,13 +4,17 @@ Run:  uvicorn main:app --port 8000   (from backend/)
 """
 from __future__ import annotations
 
+import logging
 import time
+import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from config import settings
 from engine.composer import (
     Composer,
     audit_citations,
@@ -24,16 +28,48 @@ app = FastAPI(title="IP-SAKTI Sahayak", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=settings.cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Structured logging: grep-able request ids, startup banner with real state.
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+log = logging.getLogger("ipsakti")
+
 DATA_DIR = Path(__file__).resolve().parent / "data"
 clauses, retriever = build_index(DATA_DIR)
-composer = Composer()
+composer = Composer(model=settings.groq_model, api_key=settings.groq_api_key)
 
 MODEL_NOTE = "llm" if composer.available else "offline-extractive"
+log.info(
+    "startup clauses=%d mode=%s model=%s cors=%s",
+    len(clauses), MODEL_NOTE,
+    composer.model if composer.available else "-",
+    ",".join(settings.cors_origins),
+)
+
+# Tiny LRU for repeat identical asks — bounded at 128 entries, zero deps.
+_ANSWER_CACHE: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+_CACHE_MAX = 128
+
+
+def _cache_get(key: tuple[str, str]) -> dict | None:
+    if key in _ANSWER_CACHE:
+        _ANSWER_CACHE.move_to_end(key)
+        return _ANSWER_CACHE[key]
+    return None
+
+
+def _cache_put(key: tuple[str, str], value: dict) -> None:
+    _ANSWER_CACHE[key] = value
+    _ANSWER_CACHE.move_to_end(key)
+    if len(_ANSWER_CACHE) > _CACHE_MAX:
+        _ANSWER_CACHE.popitem(last=False)
 
 
 class AskRequest(BaseModel):
@@ -71,7 +107,18 @@ def _answer_from_clauses(retrieved: list[Clause]) -> str:
 @app.post("/ask")
 def ask(req: AskRequest):
     t0 = time.time()
-    hits = retriever.search(req.question, top_k=6)
+    rid = uuid.uuid4().hex[:12]
+    key = (req.question.strip(), req.lang)
+    cached = _cache_get(key)
+    if cached is not None:
+        body = dict(cached)
+        body["cached"] = True
+        body["latency_ms"] = int((time.time() - t0) * 1000)
+        log.info("ask rid=%s lang=%s mode=%s cached=true latency_ms=%d",
+                 rid, req.lang, body["mode"], body["latency_ms"])
+        return body
+
+    hits = retriever.search(req.question, top_k=settings.max_clauses_returned)
     retrieved = [c for c, _ in hits]
     if composer.available and retrieved:
         mode = "llm"
@@ -87,7 +134,7 @@ def ask(req: AskRequest):
             answer_hi = composer.translate_hi(answer_en)
         except Exception:
             answer_hi = None
-    return {
+    body = {
         "question": req.question,
         "lang": req.lang,
         "mode": mode,
@@ -106,8 +153,13 @@ def ask(req: AskRequest):
             for c in cited
         ],
         "dropped_sentences": dropped,
+        "cached": False,
         "latency_ms": int((time.time() - t0) * 1000),
     }
+    _cache_put(key, body)
+    log.info("ask rid=%s lang=%s mode=%s retrieved=%d dropped=%d latency_ms=%d",
+             rid, req.lang, mode, len(retrieved), dropped, body["latency_ms"])
+    return body
 
 
 @app.post("/translate")
