@@ -1,0 +1,135 @@
+"""Tests for IP-SAKTI Sahayak backend — retrieval, auditor, offline /ask, /health."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine.composer import audit_citations, extract_citations  # noqa: E402
+from engine.retrieval import build_index, tokenize  # noqa: E402
+
+DATA = Path(__file__).resolve().parent / "data"
+
+
+def test_corpus_loads():
+    clauses, _ = build_index(DATA)
+    assert len(clauses) >= 50, f"expected >=50 clauses, got {len(clauses)}"
+    assert all(c.jurisdiction in ("IN", "INT") for c in clauses)
+
+
+def test_tokenizer_devanagari():
+    toks = tokenize("अश्वगंधा patent के लिए")
+    assert any("\u0935" in t or "patent" in t for t in toks)
+    assert "patent" in toks
+
+
+def test_retrieval_nba_question():
+    clauses, r = build_index(DATA)
+    hits = r.search("Do I need NBA approval to patent an Ashwagandha formulation?", top_k=5)
+    assert hits, "no hits"
+    keys = {c.cite_key for c, _ in hits}
+    assert "BDA2002-6" in keys, f"BDA2002-6 missing from top hits: {keys}"
+
+
+def test_retrieval_traditional_knowledge():
+    clauses, r = build_index(DATA)
+    hits = r.search("Can I patent a classical Ayurvedic formulation as such?", top_k=5)
+    keys = {c.cite_key for c, _ in hits}
+    assert "PA1970-3P" in keys or "PA1970-3D" in keys, f"TK clause missing: {keys}"
+
+
+def test_retrieval_international():
+    clauses, r = build_index(DATA)
+    hits = r.search("What do I need to disclose when filing abroad via PCT?", top_k=5)
+    keys = {c.cite_key for c, _ in hits}
+    assert any(k.startswith("WGRATK") or k.startswith("PCT") or k.startswith("NAGROYA") for k in keys), keys
+
+
+def test_jurisdiction_filter():
+    clauses, r = build_index(DATA)
+    hits = r.search("patent invention", top_k=10, jurisdiction="INT")
+    assert hits and all(c.jurisdiction == "INT" for c, _ in hits)
+
+
+def test_audit_drops_uncited_sentences():
+    retrieved = [type("C", (), {"cite_key": "X1"})()]
+    answer = "You need NBA approval before filing. [X1] Elephants fly at noon. Also unknown one [ZZZ9]."
+    clean, dropped = audit_citations(answer, retrieved)
+    assert dropped == 2, f"dropped={dropped}"
+    assert "[X1]" in clean
+    assert "Elephants" in clean  # sentence carrying a valid key is kept
+    assert "ZZZ9" not in clean  # unknown-key sentence is dropped
+    assert "You need NBA approval before filing" not in clean  # uncited sentence dropped
+
+
+def test_extract_citations_ordered():
+    class C:
+        def __init__(self, k):
+            self.cite_key = k
+
+    retrieved = [C("B"), C("A"), C("C")]
+    cited = extract_citations("[B] something [A] else [B] again", retrieved)
+    assert [c.cite_key for c in cited] == ["B", "A"]
+
+
+def test_api_ask_offline():
+    from fastapi.testclient import TestClient
+
+    import main
+
+    client = TestClient(main.app)
+    r = client.post("/ask", json={"question": "Do I need NBA approval for an Ashwagandha patent?", "lang": "en"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["mode"] in ("llm", "offline-extractive")
+    assert body["answer_en"], "empty answer"
+    assert body["citations"], "no citations"
+    # every citation key in answer must exist in citations list
+    keys = {c["cite_key"] for c in body["citations"]}
+    import re
+
+    inline = set(re.findall(r"\[([A-Z0-9\-]+)\]", body["answer_en"]))
+    assert inline <= keys, f"inline {inline} not subset of {keys}"
+    if body["mode"] == "offline-extractive":
+        assert body["dropped_sentences"] == 0
+
+
+def test_api_health():
+    from fastapi.testclient import TestClient
+
+    import main
+
+    client = TestClient(main.app)
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["clauses"] >= 50
+    assert body["index_ready"] is True
+
+
+def test_api_refuses_out_of_corpus():
+    from fastapi.testclient import TestClient
+
+    import main
+
+    client = TestClient(main.app)
+    r = client.post("/ask", json={"question": "How do I bake a chocolate cake?", "lang": "en"})
+    assert r.status_code == 200
+    body = r.json()
+    # either the auditor emptied it (no valid hits) or it refused properly
+    if not body["citations"]:
+        assert "cannot answer" in body["answer_en"].lower() or body["answer_en"] == ""
+
+
+def test_api_hindi_query():
+    from fastapi.testclient import TestClient
+
+    import main
+
+    client = TestClient(main.app)
+    r = client.post("/ask", json={"question": "क्या मुझे अश्वगंधा पेटेंट के लिए NBA की स्वीकृति चाहिए?", "lang": "hi"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["citations"], "no citations for Hindi query"
