@@ -1,24 +1,28 @@
-"""IP-SAKTI Sahayak — answer composer (LLM via Groq) + citation auditor + Hindi translation.
+"""IP-SAKTI Sahayak — answer composer (LLM via any OpenAI-compatible API) + citation auditor + Hindi translation.
 
 The composer prompt forces the LLM to answer ONLY from the retrieved clauses,
 using inline cite keys. The deterministic citation auditor then:
   1. verifies every sentence carries at least one [KEY] citation;
   2. drops (and counts) any sentence with no citation or an unknown key;
   3. refuses cleanly when retrieval is empty.
+
+LLM provider is fully configurable via env vars (Groq, nara router, OpenAI,
+Together, any /v1/chat/completions endpoint):
+  LLM_API_BASE   e.g. https://router.bynara.id/v1
+  LLM_MODEL      e.g. mimo-v2.5-free
+  LLM_API_KEY    the provider key
+Legacy GROQ_API_KEY is still honored (base defaults to Groq) for compatibility.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
-import time
 from typing import Optional
 
-from .retrieval import Clause
+import httpx
 
-try:
-    from groq import Groq
-except ImportError:
-    Groq = None  # optional dependency; offline mode works without it
+from .retrieval import Clause
 
 CITE_RE = re.compile(r"\[([A-Z0-9\-]+)\]")
 _RAW_SENT_SPLIT = re.compile(r"(?<=[.!?।])\s+")
@@ -30,10 +34,11 @@ _ABBREV_RE = re.compile(
 
 
 def split_sentences(text: str) -> list[str]:
-    """Sentence-split that ignores abbreviation periods (Sec., Art., e.g. …)."""
+    """Sentence-split that ignores abbreviation periods (Sec., Art., e.g. ...)."""
     protected = _ABBREV_RE.sub(lambda m: m.group(1)[:-1] + "\u00a7", text)
     parts = [p for p in _RAW_SENT_SPLIT.split(protected) if p.strip()]
     return [p.replace("\u00a7", ".") for p in parts]
+
 
 SYSTEM_PROMPT = """You are IP-SAKTI Sahayak, an assistant for Ayurveda intellectual-property and regulatory guidance in India.
 
@@ -45,41 +50,79 @@ STRICT RULES:
 5. Never claim to give legal advice. End with: "This is general guidance from demo provisions, not legal advice."
 6. Maximum 180 words."""
 
-TRANSLATE_PROMPT = """You are a precise legal translator. Translate the English answer into natural Hindi (Devanagari).
-Keep citation keys EXACTLY as they are, e.g. [BDA2002-6] must appear unchanged in the Hindi text.
-Do not add or remove facts. Output only the translation."""
+TRANSLATE_PROMPT = """Translate the English legal-guidance text into natural Hindi (Devanagari).
+
+HARD RULES — violations make the output useless:
+- Output ONLY the Hindi translation as your final answer.
+- Do NOT show your analysis, reasoning, steps, or planning. No preamble.
+- Do NOT repeat or quote the English source.
+- Keep every citation key EXACTLY as-is, e.g. [BDA2002-6] must appear unchanged.
+- Do not add, remove, or reinterpret facts.
+
+Example input:  "You need NBA approval before filing [BDA2002-6]."
+Example output: "आपको [BDA2002-6] दायर करने से पहले NBA की स्वीकृति चाहिए।"
+
+Text to translate:
+"""
 
 
 class Composer:
-    def __init__(self, model: str = "llama-3.1-8b-instant", api_key: Optional[str] = None):
-        self.model = model
-        self.api_key = api_key or os.environ.get("GROQ_API_KEY")
-        self.client = None
-        if self.api_key and Groq is not None:
-            try:
-                self.client = Groq(api_key=self.api_key)
-            except Exception:
-                self.client = None
+    """Thin OpenAI-compatible chat client (works with Groq, nara router, etc.)."""
+
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+        timeout_s: float = 60.0,
+    ):
+        self.api_base = (api_base or os.environ.get("LLM_API_BASE") or "").rstrip("/")
+        self.api_key = api_key or os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY")
+        self.model = model or os.environ.get("LLM_MODEL") or "llama-3.1-8b-instant"
+        if not self.api_base and self.api_key:
+            # legacy default: Groq
+            self.api_base = "https://api.groq.com/openai/v1"
+        self.timeout_s = timeout_s
+        self._client: Optional[httpx.Client] = None
+        if self.api_key and self.api_base:
+            self._client = httpx.Client(
+                base_url=self.api_base,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=timeout_s,
+            )
 
     @property
     def available(self) -> bool:
-        return self.client is not None
+        return self._client is not None
 
     def _chat(self, system: str, user: str, max_tokens: int = 700, temperature: float = 0.15) -> str:
-        resp = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            max_tokens=max_tokens,
-            temperature=temperature,
+        resp = self._client.post(
+            "/chat/completions",
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            },
         )
-        return resp.choices[0].message.content.strip()
+        resp.raise_for_status()
+        data = resp.json()
+        msg = data["choices"][0]["message"]
+        content = msg.get("content")
+        if not content:
+            # some free-tier models return null content; try reasoning, then
+            # streaming-style delta, else fail loudly with what we got
+            content = msg.get("reasoning") or msg.get("reasoning_content") or ""
+            if not content:
+                raise RuntimeError(f"empty completion content: {json.dumps(data)[:300]}")
+        return content.strip()
 
     def compose(self, question: str, retrieved: list[Clause]) -> str:
         if not self.available:
-            raise RuntimeError("LLM not configured (no GROQ_API_KEY)")
+            raise RuntimeError("LLM not configured (set LLM_API_BASE, LLM_MODEL, LLM_API_KEY)")
         if not retrieved:
             return (
                 "I cannot answer this from the available provisions. "
@@ -95,7 +138,8 @@ class Composer:
     def translate_hi(self, text: str) -> str:
         if not self.available:
             raise RuntimeError("LLM not configured")
-        return self._chat(TRANSLATE_PROMPT, text, max_tokens=900, temperature=0.1)
+        out = self._chat(TRANSLATE_PROMPT, text, max_tokens=900, temperature=0.1)
+        return strip_reasoning_leak(out)
 
 
 BOILERPLATE_KEEP = ("not legal advice", "general guidance")
@@ -137,6 +181,42 @@ def audit_citations(answer: str, retrieved: list[Clause]) -> tuple[str, int]:
         else:
             dropped += 1  # zero valid citations, or an unknown/foreign key
     return " ".join(out), dropped
+
+
+def strip_reasoning_leak(text: str) -> str:
+    """Remove reasoning-model artifacts from a translation output.
+
+    Reasoning models sometimes prepend analysis ("Analyze the Source Text...",
+    "**Sentence 1:** ...", planning bullets) before the actual translation.
+    Heuristics:
+      1. If a Devanagari-run section exists, keep from its first occurrence
+         (they quote the English source inside reasoning; the real translation
+         is where Hindi starts) — but only drop the prefix if the prefix itself
+         contains no Devanagari (it's reasoning, not translation).
+      2. Drop leading "Final answer:"-style labels.
+      3. Strip markdown list/planning scaffolding around an otherwise-clean
+         translation (e.g. leading "- ").
+    """
+    import re as _re
+
+    t = text.strip()
+    # remove explicit final-answer labels (they may sit on the same line as
+    # the translation, so handle before Hindi-position logic)
+    t = _re.sub(
+        r"(?im)^[^\u0900-\u097F]{0,80}?(?:final answer|answer|translation|अनुवाद)\s*[:\-–—]\s*",
+        "", t,
+    )
+    dev = _re.search(r"[\u0900-\u097F]", t)
+    if dev:
+        # walk back from the first Devanagari glyph to the start of its line
+        start = t.rfind("\n", 0, dev.start()) + 1
+        prefix = t[:start].strip()
+        # prefix is reasoning scaffolding if it has no Hindi
+        if prefix and not _re.search(r"[\u0900-\u097F]", prefix):
+            t = t[start:].strip()
+    # clean leading list scaffolding on the remaining translation
+    t = _re.sub(r"^[\*\-\u2022\d\.\)\s]+", "", t)
+    return t.strip()
 
 
 def normalize_inline_citations(answer: str) -> str:

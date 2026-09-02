@@ -150,6 +150,25 @@ def test_answer_cache_hits_on_repeat_ask():
     assert r2["latency_ms"] <= r1["latency_ms"]
 
 
+def test_strip_reasoning_leak():
+    from engine.composer import strip_reasoning_leak
+
+    leaked = (
+        "1. **Analyze the Source Text:**\n"
+        "   * Sentence 1: quote of English [BDA2002-6]\n"
+        "Final answer: आपको [BDA2002-6] दायर करने से पहले NBA की स्वीकृति चाहिए।"
+    )
+    clean = strip_reasoning_leak(leaked)
+    assert clean.startswith("आपको")
+    assert "[BDA2002-6]" in clean
+    assert "Analyze" not in clean
+    # clean input passes through untouched
+    plain = "आपको [BDA2002-6] दायर करने से पहले NBA की स्वीकृति चाहिए।"
+    assert strip_reasoning_leak(plain) == plain
+    # leading list scaffolding removed
+    assert strip_reasoning_leak("- आपको स्वीकृति चाहिए।").startswith("आपको")
+
+
 def test_settings_env_overrides():
     import os
 
@@ -157,7 +176,8 @@ def test_settings_env_overrides():
 
     s = Settings()
     assert "http://localhost:3000" in s.cors_origins
-    assert s.groq_model == "llama-3.1-8b-instant"
+    assert s.llm_model == "inclusionai/ling-3.0-flash-fin:free"
+    assert s.llm_api_base == "https://openrouter.ai/api/v1"
     assert s.max_clauses_returned == 6
     # origins parser handles empty/dirty input
     assert _split_origins(" a.com , b.com ,") == ["a.com", "b.com"]

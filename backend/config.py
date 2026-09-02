@@ -11,8 +11,16 @@ def _split_origins(raw: str) -> list[str]:
 
 @dataclass
 class Settings:
-    groq_api_key: str = field(default_factory=lambda: os.environ.get("GROQ_API_KEY", ""))
-    groq_model: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant"))
+    # LLM — any OpenAI-compatible provider (OpenRouter, Groq, Together, …)
+    llm_api_key: str = field(default_factory=lambda: os.environ.get(
+        "LLM_API_KEY", os.environ.get("GROQ_API_KEY", "")
+    ))
+    llm_model: str = field(default_factory=lambda: os.environ.get(
+        "LLM_MODEL", "inclusionai/ling-3.0-flash-fin:free"
+    ))
+    llm_api_base: str = field(default_factory=lambda: os.environ.get(
+        "LLM_API_BASE", "https://openrouter.ai/api/v1"
+    ))
     cors_origins: list[str] = field(default_factory=lambda: _split_origins(
         os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
     ))

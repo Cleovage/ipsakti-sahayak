@@ -43,7 +43,11 @@ log = logging.getLogger("ipsakti")
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 clauses, retriever = build_index(DATA_DIR)
-composer = Composer(model=settings.groq_model, api_key=settings.groq_api_key)
+composer = Composer(
+    model=settings.llm_model,
+    api_key=settings.llm_api_key,
+    api_base=settings.llm_api_base,
+)
 
 MODEL_NOTE = "llm" if composer.available else "offline-extractive"
 log.info(
@@ -132,7 +136,8 @@ def ask(req: AskRequest):
     if req.lang == "hi" and composer.available:
         try:
             answer_hi = composer.translate_hi(answer_en)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            log.warning("translate failed rid=%s error=%s", rid, exc)
             answer_hi = None
     body = {
         "question": req.question,
