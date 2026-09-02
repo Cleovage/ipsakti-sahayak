@@ -21,6 +21,7 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  applicationName: "IP-SAKTI Sahayak",
   title: "IP-SAKTI Sahayak — Ayurveda IP Assistant",
   description:
     "Multilingual, source-cited RAG assistant for Ayurveda intellectual-property and regulatory guidance (SIH 2026).",

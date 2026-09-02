@@ -19,10 +19,23 @@ _LATIN = r"[a-z0-9]+"
 
 _TOKEN_RE = re.compile(f"{_LATIN}|{_DEV}")
 
+# English + common Hindi stopwords: carry no legal meaning, and without
+# filtering they give every query a nonzero BM25 score (hallucination risk:
+# "how do i bake a cake" matched provisions via "i", "do", "a").
+_STOPWORDS = frozenset("""
+i a an the do does did is are was were be been being to of in on for with and or
+not no how what when where which who whom why can could should would will shall
+may might must have has had it its this that these those my me mine we our us
+you your he she they them their as at by from up about into over after again
+further then once here there all any both each few more most other some such
+only own same so than too very just now also
+""".split())
+_STOPWORDS |= frozenset("के की का क्या में से है हैं और को पर यह ये भी लिए हो में".split())
+
 
 def tokenize(text: str) -> list[str]:
-    """Lowercase latin, keep Devanagari words, strip punctuation."""
-    return _TOKEN_RE.findall(text.lower())
+    """Lowercase latin, keep Devanagari words, strip punctuation and stopwords."""
+    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
 
 
 def _norm_tag(tag: str) -> str:
@@ -96,7 +109,13 @@ class BM25Retriever:
             s += idf * (f * (self.k1 + 1)) / (f + self.k1 * (1 - self.b + self.b * dl / self.avgdl))
         return s
 
-    def search(self, query: str, top_k: int = 6, jurisdiction: str | None = None) -> list[tuple[Clause, float]]:
+    def search(self, query: str, top_k: int = 6, jurisdiction: str | None = None,
+               min_score: float = 1.0) -> list[tuple[Clause, float]]:
+        """Return (clause, score) pairs above min_score, best first.
+
+        The floor prevents stopword-only queries from producing spurious
+        matches (refusal path depends on an empty result).
+        """
         q = tokenize(query)
         if not q:
             return []
@@ -106,7 +125,7 @@ class BM25Retriever:
             if wanted and c.jurisdiction != wanted:
                 continue
             s = self._score(q, i)
-            if s > 0:
+            if s >= min_score:
                 scored.append((c, s))
         scored.sort(key=lambda x: -x[1])
         return scored[:top_k]
