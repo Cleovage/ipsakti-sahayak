@@ -21,7 +21,19 @@ except ImportError:
     Groq = None  # optional dependency; offline mode works without it
 
 CITE_RE = re.compile(r"\[([A-Z0-9\-]+)\]")
-SENT_SPLIT = re.compile(r"(?<=[.!?।])\s+")
+_RAW_SENT_SPLIT = re.compile(r"(?<=[.!?।])\s+")
+
+# Abbreviations whose trailing period must NOT end a sentence.
+_ABBREV_RE = re.compile(
+    r"\b((?:Sec|Secs|Art|Arts|Sch|Rule|Rules|Cl|No|vs|Mr|Mrs|Dr|St|etc|Fig|Para|Ch|Pt|Rs|e\.g|i\.e)\.)"
+)
+
+
+def split_sentences(text: str) -> list[str]:
+    """Sentence-split that ignores abbreviation periods (Sec., Art., e.g. …)."""
+    protected = _ABBREV_RE.sub(lambda m: m.group(1)[:-1] + "\u00a7", text)
+    parts = [p for p in _RAW_SENT_SPLIT.split(protected) if p.strip()]
+    return [p.replace("\u00a7", ".") for p in parts]
 
 SYSTEM_PROMPT = """You are IP-SAKTI Sahayak, an assistant for Ayurveda intellectual-property and regulatory guidance in India.
 
@@ -102,7 +114,7 @@ def audit_citations(answer: str, retrieved: list[Clause]) -> tuple[str, int]:
     citation — it asserts nothing about the law.
     """
     valid = {c.cite_key for c in retrieved}
-    sents = [s.strip() for s in SENT_SPLIT.split(answer) if s.strip()]
+    sents = [s.strip() for s in split_sentences(answer) if s.strip()]
     out: list[str] = []
     dropped = 0
     for s in sents:
@@ -125,6 +137,22 @@ def audit_citations(answer: str, retrieved: list[Clause]) -> tuple[str, int]:
         else:
             dropped += 1  # zero valid citations, or an unknown/foreign key
     return " ".join(out), dropped
+
+
+def normalize_inline_citations(answer: str) -> str:
+    """Move misplaced bracketed keys out of mid-sentence positions.
+
+    Turns "under Sec [BDSUR2004-APP]. 6 files Form I" into
+    "under Sec 6 files Form I [BDSUR2004-APP]." — clause snippets sometimes
+    carry a key right before a non-terminal fragment.
+    """
+    answer = re.sub(
+        r"\[([A-Z0-9-]+)\]\s*\.\s*(?=[a-z0-9(])",
+        lambda m: f" [{m.group(1)}] ",
+        answer,
+    )
+    answer = re.sub(r"  +", " ", answer)
+    return answer
 
 
 def extract_citations(answer: str, retrieved: list[Clause]) -> list[Clause]:

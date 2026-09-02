@@ -11,7 +11,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from engine.composer import SENT_SPLIT, Composer, audit_citations, extract_citations
+from engine.composer import (
+    Composer,
+    audit_citations,
+    extract_citations,
+    normalize_inline_citations,
+    split_sentences,
+)
 from engine.retrieval import Clause, build_index
 
 app = FastAPI(title="IP-SAKTI Sahayak", version="0.1.0")
@@ -54,7 +60,7 @@ def _answer_from_clauses(retrieved: list[Clause]) -> str:
         )
     out: list[str] = []
     for c in retrieved[:4]:
-        sents = [s.strip() for s in SENT_SPLIT.split(c.text) if s.strip()]
+        sents = [s.strip() for s in split_sentences(c.text) if s.strip()]
         for s in sents[:2]:
             core = s.rstrip(".!?।")
             out.append(f"{core} [{c.cite_key}].")
@@ -73,7 +79,7 @@ def ask(req: AskRequest):
     else:
         mode = "offline-extractive"
         raw = _answer_from_clauses(retrieved)
-    answer_en, dropped = audit_citations(raw, retrieved)
+    answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
     cited = extract_citations(answer_en, retrieved)
     answer_hi = None
     if req.lang == "hi" and composer.available:
