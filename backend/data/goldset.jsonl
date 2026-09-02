@@ -1,0 +1,24 @@
+{"question": "Do I need NBA approval to patent an Ashwagandha formulation?", "lang": "en", "expected_keys": ["BDA2002-6"]}
+{"question": "Can I patent a classical Ayurvedic formulation as such?", "lang": "en", "expected_keys": ["PA1970-3P"]}
+{"question": "What is the efficacy bar for patenting a new form of a known medicinal plant?", "lang": "en", "expected_keys": ["PA1970-3D"]}
+{"question": "Does a foreign company need NBA approval to access Indian biological resources?", "lang": "en", "expected_keys": ["BDA2002-3"]}
+{"question": "What must I disclose when filing a patent abroad via PCT?", "lang": "en", "expected_keys": ["WGRATK-2024", "PCT-ART5"]}
+{"question": "How do I protect the brand name of my Ayurvedic product?", "lang": "en", "expected_keys": ["TMA1999-2"]}
+{"question": "What rules apply when exporting Ayurvedic products to the USA?", "lang": "en", "expected_keys": ["USFDA-DSHEA"]}
+{"question": "How can I sell traditional herbal medicines in the European Union?", "lang": "en", "expected_keys": ["EU-THMPD"]}
+{"question": "Can I advertise that my Ayurvedic product cures diabetes?", "lang": "en", "expected_keys": ["AYUSH-ADV"]}
+{"question": "What are farmers' rights over medicinal plant seeds?", "lang": "en", "expected_keys": ["PVA2001-39"]}
+{"question": "What manufacturing licence and GMP standards apply to ASU drugs?", "lang": "en", "expected_keys": ["DCA1940-SCHT"]}
+{"question": "How does a producers' association register a geographical indication?", "lang": "en", "expected_keys": ["GIA1999-11"]}
+{"question": "Is a mixture of known herbs patentable if properties just add up?", "lang": "en", "expected_keys": ["PA1970-3E"]}
+{"question": "How do I oppose a patent that steals traditional knowledge?", "lang": "en", "expected_keys": ["PA1970-25K", "PA1970-64P"]}
+{"question": "What is the TKDL and how is it used against biopiracy?", "lang": "en", "expected_keys": ["TKDL-OV", "TKDL-FAM"]}
+{"question": "Can I keep my extraction process secret instead of patenting it?", "lang": "en", "expected_keys": ["TS-PRACTICE"]}
+{"question": "What fees does a startup pay for a patent and how long until grant?", "lang": "en", "expected_keys": ["PA1970-FEE"]}
+{"question": "Do Indian citizens need to inform the State Biodiversity Board for commercial use?", "lang": "en", "expected_keys": ["BDA2002-7"]}
+{"question": "What are the new 2023 exemptions for AYUSH practitioners under the Biodiversity Act?", "lang": "en", "expected_keys": ["BDA2023-EXEMPT"]}
+{"question": "What is the difference between a classical and proprietary ASU medicine pathway?", "lang": "en", "expected_keys": ["AYUSH-SRC", "DCA1940-3E"]}
+{"question": "क्या मुझे अश्वगंधा पेटेंट के लिए NBA की स्वीकृति चाहिए?", "lang": "hi", "expected_keys": ["BDA2002-6"]}
+{"question": "NBA approval से पहले कौन सा form भरना पड़ता है?", "lang": "hi", "expected_keys": ["BDSUR2004-APP"]}
+{"question": "How do I bake a chocolate cake?", "lang": "en", "expected_keys": []}
+{"question": "Who won the cricket world cup final?", "lang": "en", "expected_keys": []}

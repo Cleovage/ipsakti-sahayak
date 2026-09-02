@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Optional
+from typing import Iterator, Optional
 
 import httpx
 
@@ -120,7 +120,24 @@ class Composer:
                 raise RuntimeError(f"empty completion content: {json.dumps(data)[:300]}")
         return content.strip()
 
-    def compose(self, question: str, retrieved: list[Clause]) -> str:
+    def _user_prompt(self, question: str, retrieved: list[Clause],
+                     history: list[dict] | None = None) -> str:
+        """Build the user-turn content shared by compose() and compose_stream()."""
+        ctx = "\n\n".join(
+            f"[{c.cite_key}] ({c.jurisdiction}) {c.source} {c.clause_ref} — {c.title}\n{c.text}"
+            for c in retrieved
+        )
+        parts = []
+        if history:
+            convo = "\n".join(f"{'Q' if h['role'] == 'user' else 'A'}: {h['text']}" for h in history[-4:])
+            parts.append(f"EARLIER CONSULTATION (for context only, do not re-cite):\n{convo}")
+        parts.append(f"CONTEXT CLAUSES:\n{ctx}")
+        parts.append(f"QUESTION: {question}")
+        parts.append("Answer per the strict rules.")
+        return "\n\n".join(parts)
+
+    def compose(self, question: str, retrieved: list[Clause],
+                history: list[dict] | None = None, strictness: int = 0) -> str:
         if not self.available:
             raise RuntimeError("LLM not configured (set LLM_API_BASE, LLM_MODEL, LLM_API_KEY)")
         if not retrieved:
@@ -128,12 +145,55 @@ class Composer:
                 "I cannot answer this from the available provisions. "
                 "Please consult the Ministry of Ayush or a legal professional."
             )
-        ctx = "\n\n".join(
-            f"[{c.cite_key}] ({c.jurisdiction}) {c.source} {c.clause_ref} — {c.title}\n{c.text}"
-            for c in retrieved
+        rules = SYSTEM_PROMPT
+        if strictness > 0:
+            rules += (
+                f"\n\nIMPORTANT: your previous attempt had {strictness} uncited sentences rejected. "
+                "Every single factual sentence MUST end with at least one bracketed citation key. "
+                "No exceptions."
+            )
+        return self._chat(rules, self._user_prompt(question, retrieved, history))
+
+    def compose_stream(self, question: str, retrieved: list[Clause],
+                       history: list[dict] | None = None) -> "Iterator[str]":
+        """Streaming variant of compose — yields text deltas as they arrive.
+
+        Used for the SSE /ask/stream endpoint; the non-streaming compose()
+        remains the audited path of record.
+        """
+        if not self.available:
+            raise RuntimeError("LLM not configured")
+        resp = self._client.stream(
+            "/chat/completions",
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": self._user_prompt(question, retrieved, history)},
+                ],
+                "max_tokens": 700,
+                "temperature": 0.15,
+                "stream": True,
+            },
         )
-        user = f"CONTEXT CLAUSES:\n{ctx}\n\nQUESTION: {question}\n\nAnswer per the strict rules."
-        return self._chat(SYSTEM_PROMPT, user)
+        with resp as r:
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                text = line.decode("utf-8")
+                if not text.startswith("data:"):
+                    continue
+                payload = text[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    import json as _json
+                    delta = _json.loads(payload)["choices"][0]["delta"].get("content")
+                except (ValueError, KeyError, IndexError):
+                    continue
+                if delta:
+                    yield delta
 
     def translate_hi(self, text: str) -> str:
         if not self.available:

@@ -82,6 +82,7 @@ export default function Home() {
   const [health, setHealth] = useState<Health | null>(null);
   const [listening, setListening] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [preview, setPreview] = useState("");
 
   const riverRef = useRef<HTMLDivElement>(null);
   const consoleRef = useRef<HTMLTextAreaElement>(null);
@@ -139,22 +140,59 @@ export default function Home() {
     if (!q || loading) return;
     setLoading(true);
     setError(null);
+    // turn enters the river immediately; preview streams into it
+    const history = turns.slice(-4).flatMap((t) => [
+      { role: "user", text: t.q },
+      ...(t.a ? [{ role: "assistant", text: t.a.answer_en }] : []),
+    ]);
     setTurns((t) => [...t, { q, lang, a: null }]);
     setQuestion("");
+    setPreview("");
     try {
-      const r = await fetch(`${API}/ask`, {
+      const res = await fetch(`${API}/ask/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: q, lang }),
+        body: JSON.stringify({ question: q, lang, history }),
       });
-      if (!r.ok) throw new Error(`Backend returned ${r.status}`);
-      const a: AskResponse = await r.json();
-      setTurns((t) => t.map((tn, i) => (i === t.length - 1 ? { ...tn, a } : tn)));
+      if (!res.ok) throw new Error(`Backend returned ${res.status}`);
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("no stream body");
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            const ev = JSON.parse(line.slice(5).trim());
+            if (ev.t === "delta") {
+              setPreview((p) => p + ev.v);
+            } else if (ev.t === "final") {
+              setPreview("");
+              const { t: _tag, ...a } = ev;
+              setTurns((ts) => ts.map((tn, i) => (i === ts.length - 1 ? { ...tn, a } : tn)));
+            } else if (ev.t === "refused") {
+              const a: AskResponse = {
+                question: q, lang, mode: "offline-extractive",
+                answer_en: "I cannot answer this from the available provisions. Please consult the Ministry of Ayush or a legal professional.",
+                answer_hi: null, citations: [], dropped_sentences: 0, latency_ms: 0,
+              };
+              setPreview("");
+              setTurns((ts) => ts.map((tn, i) => (i === ts.length - 1 ? { ...tn, a } : tn)));
+            }
+          } catch { /* partial JSON line — next chunk completes it */ }
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Request failed");
       setTurns((t) => t.slice(0, -1));
     } finally {
       setLoading(false);
+      setPreview("");
     }
   }
 
@@ -248,21 +286,27 @@ export default function Home() {
               {!t.a && loading && (
                 <div className="max-w-[92%]">
                   <div className="glass-deep rounded-2xl rounded-bl-md p-4">
-                    <div className="flex items-center gap-3">
-                      <div className="flex gap-1.5" aria-label="Thinking">
-                        <span className="typing-dot" />
-                        <span className="typing-dot" />
-                        <span className="typing-dot" />
-                      </div>
-                      <span className="text-[12px] text-slate-400">
-                        Consulting the provisions<span className="font-mono2 tabular-nums text-slate-500"> · {elapsed}s</span>
-                      </span>
-                    </div>
-                    <div className="mt-3.5 space-y-2">
-                      <div className="shimmer h-3 w-11/12 rounded" />
-                      <div className="shimmer h-3 w-8/12 rounded" />
-                      <div className="shimmer h-3 w-9/12 rounded" />
-                    </div>
+                    {preview ? (
+                      <p className="leading-relaxed text-[15px] text-slate-300/80 text-wrap-pretty">{preview}</p>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-3">
+                          <div className="flex gap-1.5" aria-label="Thinking">
+                            <span className="typing-dot" />
+                            <span className="typing-dot" />
+                            <span className="typing-dot" />
+                          </div>
+                          <span className="text-[12px] text-slate-400">
+                            Consulting the provisions<span className="font-mono2 tabular-nums text-slate-500"> · {elapsed}s</span>
+                          </span>
+                        </div>
+                        <div className="mt-3.5 space-y-2">
+                          <div className="shimmer h-3 w-11/12 rounded" />
+                          <div className="shimmer h-3 w-8/12 rounded" />
+                          <div className="shimmer h-3 w-9/12 rounded" />
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -364,10 +408,13 @@ function AnswerCard({
   const inCount = a.citations.filter((c) => c.jurisdiction !== "INT").length;
   const intCount = a.citations.length - inCount;
 
-  // parse answer into: headline (first sentence), points, next-steps
+  // parse answer into: headline (lead sentences), points, next-steps
   const sentences = a.answer_en.split(/(?<=[.!?।])\s+/).filter(Boolean);
-  const headline = sentences[0] ?? "";
-  const body = sentences.slice(1);
+  const VERDICT = /^(yes|no|you (do not|don'?t|need|must|should)|generally|under sec\. \d)/i;
+  const leadCount = sentences.length > 1 && !VERDICT.test(sentences[0].trim())
+    ? 2 : 1;
+  const headline = sentences.slice(0, leadCount).join(" ");
+  const body = sentences.slice(leadCount);
   const nextIdx = body.findIndex((s) => /^next steps/i.test(s.trim()));
   const points = nextIdx === -1 ? body : body.slice(0, nextIdx);
   const steps = nextIdx === -1 ? [] : body.slice(nextIdx).filter((s) => !/not legal advice/i.test(s));

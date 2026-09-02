@@ -5,13 +5,15 @@ Run:  uvicorn main:app --port 8000   (from backend/)
 from __future__ import annotations
 
 import logging
+import json
 import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from config import settings
@@ -76,9 +78,43 @@ def _cache_put(key: tuple[str, str], value: dict) -> None:
         _ANSWER_CACHE.popitem(last=False)
 
 
+# ---- Rate limiting: per-IP token bucket, zero deps ----
+_RATE_CAPACITY = 20          # burst
+_RATE_REFILL_PER_SEC = 0.2   # sustained (12/min)
+_rate_buckets: dict[str, tuple[float, float]] = {}
+
+
+def _rate_allow(ip: str) -> bool:
+    now = time.monotonic()
+    tokens, last = _rate_buckets.get(ip, (float(_RATE_CAPACITY), now))
+    tokens = min(_RATE_CAPACITY, tokens + (now - last) * _RATE_REFILL_PER_SEC)
+    ok = tokens >= 1.0
+    if ok:
+        tokens -= 1.0
+    _rate_buckets[ip] = (tokens, now)
+    if len(_rate_buckets) > 10_000:
+        _rate_buckets.clear()  # crude memory guard for demo scale
+    return ok
+
+
+def _compose_with_retry(question: str, retrieved: list[Clause], history: list[dict] | None):
+    """Compose, then retry ONCE with a stricter prompt if the auditor
+    dropped more than 2 sentences (uncited/invalid claims)."""
+    raw = composer.compose(question, retrieved, history=history)
+    answer, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+    if dropped > 2:
+        log.info("retrying compose: dropped=%d", dropped)
+        raw2 = composer.compose(question, retrieved, history=history, strictness=dropped)
+        answer2, dropped2 = audit_citations(normalize_inline_citations(raw2), retrieved)
+        if dropped2 < dropped:
+            return answer2, dropped2
+    return answer, dropped
+
+
 class AskRequest(BaseModel):
     question: str
     lang: str = "en"
+    history: list[dict] | None = None  # [{role: "user"|"assistant", text: str}]
 
 
 class TranslateRequest(BaseModel):
@@ -109,7 +145,9 @@ def _answer_from_clauses(retrieved: list[Clause]) -> str:
 
 
 @app.post("/ask")
-def ask(req: AskRequest):
+def ask(req: AskRequest, request: Request):
+    if not _rate_allow(request.client.host if request.client else "anon"):
+        return JSONResponse({"error": "rate limit exceeded — slow down"}, status_code=429)
     t0 = time.time()
     rid = uuid.uuid4().hex[:12]
     key = (req.question.strip(), req.lang)
@@ -126,11 +164,11 @@ def ask(req: AskRequest):
     retrieved = [c for c, _ in hits]
     if composer.available and retrieved:
         mode = "llm"
-        raw = composer.compose(req.question, retrieved)
+        answer_en, dropped = _compose_with_retry(req.question, retrieved, req.history)
     else:
         mode = "offline-extractive"
         raw = _answer_from_clauses(retrieved)
-    answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+        answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
     cited = extract_citations(answer_en, retrieved)
     answer_hi = None
     if req.lang == "hi" and composer.available:
@@ -165,6 +203,73 @@ def ask(req: AskRequest):
     log.info("ask rid=%s lang=%s mode=%s retrieved=%d dropped=%d latency_ms=%d",
              rid, req.lang, mode, len(retrieved), dropped, body["latency_ms"])
     return body
+
+
+@app.post("/ask/stream")
+def ask_stream(req: AskRequest, request: Request):
+    """SSE variant: raw deltas as they arrive, then the audited final event.
+
+    Event protocol:
+      data: {"t": "delta", "v": "<text chunk>"}      — live preview text
+      data: {"t": "final", ...AskResponse}           — audited answer of record
+      data: {"t": "refused"}                         — no citations found
+    """
+    if not _rate_allow(request.client.host if request.client else "anon"):
+        return JSONResponse({"error": "rate limit exceeded — slow down"}, status_code=429)
+
+    def gen():
+        t0 = time.time()
+        hits = retriever.search(req.question, top_k=settings.max_clauses_returned)
+        retrieved = [c for c, _ in hits]
+        if composer.available and retrieved:
+            mode = "llm"
+            buf: list[str] = []
+            try:
+                for delta in composer.compose_stream(req.question, retrieved, req.history):
+                    buf.append(delta)
+                    yield f'data: {json.dumps({"t": "delta", "v": delta})}\n\n'
+            except Exception as exc:
+                log.warning("stream failed, falling back: %s", exc)
+                buf = [composer.compose(req.question, retrieved, history=req.history)]
+                yield f'data: {json.dumps({"t": "delta", "v": buf[0]})}\n\n'
+            raw = "".join(buf)
+        else:
+            mode = "offline-extractive"
+            raw = _answer_from_clauses(retrieved)
+            yield f'data: {json.dumps({"t": "delta", "v": raw})}\n\n'
+        answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+        cited = extract_citations(answer_en, retrieved)
+        answer_hi = None
+        if req.lang == "hi" and composer.available:
+            try:
+                answer_hi = composer.translate_hi(answer_en)
+            except Exception as exc:
+                log.warning("translate failed error=%s", exc)
+        if not cited:
+            yield f'data: {json.dumps({"t": "refused"})}\n\n'
+            return
+        final = {
+            "question": req.question,
+            "lang": req.lang,
+            "mode": mode,
+            "answer_en": answer_en,
+            "answer_hi": answer_hi,
+            "citations": [
+                {
+                    "cite_key": c.cite_key, "jurisdiction": c.jurisdiction,
+                    "source": c.source, "clause_ref": c.clause_ref,
+                    "title": c.title, "text": c.text, "note": c.note,
+                }
+                for c in cited
+            ],
+            "dropped_sentences": dropped,
+            "cached": False,
+            "latency_ms": int((time.time() - t0) * 1000),
+        }
+        _cache_put((req.question.strip(), req.lang), final)
+        yield f'data: {json.dumps({"t": "final", **final})}\n\n'
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.post("/translate")

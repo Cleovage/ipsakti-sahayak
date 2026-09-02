@@ -18,6 +18,7 @@ _DEV = r"[\u0900-\u097F]+"
 _LATIN = r"[a-z0-9]+"
 
 _TOKEN_RE = re.compile(f"{_LATIN}|{_DEV}")
+_DEV_RE_SEARCH = re.compile(r"[\u0900-\u097F]").search
 
 # English + common Hindi stopwords: carry no legal meaning, and without
 # filtering they give every query a nonzero BM25 score (hallucination risk:
@@ -28,14 +29,53 @@ not no how what when where which who whom why can could should would will shall
 may might must have has had it its this that these those my me mine we our us
 you your he she they them their as at by from up about into over after again
 further then once here there all any both each few more most other some such
-only own same so than too very just now also
+only own same so than too very just now also world
 """.split())
-_STOPWORDS |= frozenset("के की का क्या में से है हैं और को पर यह ये भी लिए हो में".split())
+# Hindi → English legal-domain glossary: applied BEFORE tokenization so
+# Devanagari queries retrieve English clauses by meaning (BM25 has no
+# cross-lingual signal of its own). Keys are common spoken/legal Hindi terms.
+_GLOSSARY_HI2EN = {
+    "पेटेंट": "patent", "पेटन्ट": "patent", "स्वीकृति": "approval", "अनुमति": "approval",
+    "अश्वगंधा": "ashwagandha", "ब्राह्मी": "brahmi", "औषधि": "medicine drug",
+    "दवा": "medicine drug", "फार्मूला": "formulation", "नुस्खा": "formulation",
+    "विदेश": "foreign abroad", "विदेशी": "foreign", "भारत": "india",
+    "बायोडाइवर्सिटी": "biodiversity", "जैव": "biological", "वाणिज्यिक": "commercial",
+    "बिक्री": "sale commercial", "निर्यात": "export", "बाज़ार": "market",
+    "ट्रेडमार्क": "trademark brand", "ब्रांड": "brand trademark", "नाम": "name",
+    "कानून": "law act", "अधिनियम": "act law", "धारा": "section clause",
+    "पंजीकरण": "registration", "लाइसेंस": "licence manufacturing",
+    "विज्ञापन": "advertisement", "दावा": "claim", "इलाज": "treatment cure",
+    "किसान": "farmer", "बीज": "seed variety", "पौधा": "plant",
+    "क्लासिकल": "classical", "पारंपरिक": "traditional",
+    "पारंपरिक ज्ञान": "traditional knowledge",
+    "कंपनी": "company entity", "स्टार्टअप": "startup",
+    "फाइलिंग": "filing", "फाइल": "filing file", "दायर": "filing file",
+    "शुल्क": "fee", "लागत": "cost fee", "समय": "time timeline",
+    "क्या": "", "मुझे": "", "चाहिए": "", "के": "", "की": "", "का": "", "लिए": "",
+    "में": "", "से": "", "है": "", "हैं": "", "और": "", "को": "", "पर": "",
+    "यह": "", "ये": "", "भी": "", "हो": "", "कौन": "", "सा": "", "पड़ता": "",
+    "पड़ना": "", "जाता": "", "है कि": "", "सकता": "", "कैसे": "", "क्यों": "",
+}
+
+
+def _apply_glossary(text: str) -> str:
+    """Replace known Devanagari terms with their English equivalents.
+
+    Longest keys first so multi-word entries win over their parts.
+    """
+    if not _DEV_RE_SEARCH(text):
+        return text
+    out = text
+    for k in sorted(_GLOSSARY_HI2EN, key=len, reverse=True):
+        v = _GLOSSARY_HI2EN[k]
+        if k in out:
+            out = out.replace(k, f" {v} " if v else " ")
+    return out
 
 
 def tokenize(text: str) -> list[str]:
-    """Lowercase latin, keep Devanagari words, strip punctuation and stopwords."""
-    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
+    """Lowercase latin, gloss Devanagari→English, strip punctuation + stopwords."""
+    return [t for t in _TOKEN_RE.findall(_apply_glossary(text.lower())) if t not in _STOPWORDS]
 
 
 def _norm_tag(tag: str) -> str:
@@ -113,8 +153,12 @@ class BM25Retriever:
                min_score: float = 1.0) -> list[tuple[Clause, float]]:
         """Return (clause, score) pairs above min_score, best first.
 
-        The floor prevents stopword-only queries from producing spurious
-        matches (refusal path depends on an empty result).
+        Quality floors (the refusal path depends on an empty result):
+          * score >= min_score, AND
+          * at least 2 distinct query tokens matched the clause, OR the score
+            is strong (>= 4.0) — stops two generic-word collisions (e.g.
+            "world" + "final" inside a PCT clause) from surfacing off-topic
+            queries as if they were legal questions.
         """
         q = tokenize(query)
         if not q:
@@ -125,7 +169,10 @@ class BM25Retriever:
             if wanted and c.jurisdiction != wanted:
                 continue
             s = self._score(q, i)
-            if s >= min_score:
+            if s < min_score:
+                continue
+            matched = sum(1 for t in set(q) if t in self.tf[i])
+            if matched >= 2 or s >= 4.2:
                 scored.append((c, s))
         scored.sort(key=lambda x: -x[1])
         return scored[:top_k]

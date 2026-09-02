@@ -1,6 +1,7 @@
 """Tests for IP-SAKTI Sahayak backend — retrieval, auditor, offline /ask, /health."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -8,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine.composer import audit_citations, extract_citations  # noqa: E402
 from engine.retrieval import build_index, tokenize  # noqa: E402
+
+import pytest  # noqa: E402
 
 DATA = Path(__file__).resolve().parent / "data"
 
@@ -167,6 +170,59 @@ def test_strip_reasoning_leak():
     assert strip_reasoning_leak(plain) == plain
     # leading list scaffolding removed
     assert strip_reasoning_leak("- आपको स्वीकृति चाहिए।").startswith("आपको")
+
+
+@pytest.fixture()
+def api():
+    """Fresh app + rate-limit bucket per test (tests are rate-limit-isolated)."""
+    import main
+
+    main._rate_buckets.clear()
+    from fastapi.testclient import TestClient
+
+    tc = TestClient(main.app)
+    yield tc
+    main._rate_buckets.clear()
+
+
+def test_rate_limit_blocks_burst(api):
+    codes = []
+    q = {"question": "Rate limit burst test trademark?", "lang": "en"}
+    for _ in range(30):
+        r = api.post("/ask", json=q)
+        codes.append(r.status_code)
+    assert 429 in codes, f"no 429 after 30 rapid asks: {sorted(set(codes))}"
+    assert codes[0] == 200
+
+
+def test_history_accepted_in_ask(api):
+    r = api.post("/ask", json={
+        "question": "And for exporting it to the USA?",
+        "lang": "en",
+        "history": [
+            {"role": "user", "text": "How do I protect my Ashwagandha tablet?"},
+            {"role": "assistant", "text": "You need NBA approval before filing [BDA2002-6]."},
+        ],
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["citations"], "history-bearing query should still cite"
+
+
+def test_sse_stream_offline_emits_final(api):
+    with api.stream("POST", "/ask/stream", json={
+        "question": "Trademark for my Ayurvedic brand?",
+        "lang": "en",
+    }) as r:
+        assert r.status_code == 200
+        events = []
+        for line in r.iter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+    kinds = [e["t"] for e in events]
+    assert "final" in kinds, f"no final event in {kinds}"
+    final = next(e for e in events if e["t"] == "final")
+    assert final["citations"], "final event missing citations"
 
 
 def test_settings_env_overrides():
