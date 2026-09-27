@@ -28,7 +28,7 @@ def hi_start_ok(r: dict) -> str:
     return "HI" if r.get("hi_present") and DEV_FIRST.match(str(r.get("hi_starts", ""))) else "?"
 
 DEFAULTS = [
-    "inclusionai/ling-3.0-flash-fin:free",
+    "inclusionai/ling-3.0-flash-sante:free",
     "google/gemini-2.0-flash-exp:free",
     "deepseek/deepseek-chat-v3-0324:free",
 ]

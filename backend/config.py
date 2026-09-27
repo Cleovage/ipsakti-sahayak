@@ -3,6 +3,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+# Load local .env file if present (zero new deps)
+_env_file = Path(__file__).resolve().parent / ".env"
+if _env_file.exists():
+    for _line in _env_file.read_text(encoding="utf-8").splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip())
 
 
 def _split_origins(raw: str) -> list[str]:
@@ -16,7 +26,7 @@ class Settings:
         "LLM_API_KEY", os.environ.get("GROQ_API_KEY", "")
     ))
     llm_model: str = field(default_factory=lambda: os.environ.get(
-        "LLM_MODEL", "inclusionai/ling-3.0-flash-fin:free"
+        "LLM_MODEL", "inclusionai/ling-3.0-flash-sante:free"
     ))
     llm_api_base: str = field(default_factory=lambda: os.environ.get(
         "LLM_API_BASE", "https://openrouter.ai/api/v1"

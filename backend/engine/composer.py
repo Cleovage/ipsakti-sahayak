@@ -42,6 +42,8 @@ def split_sentences(text: str) -> list[str]:
 
 SYSTEM_PROMPT = """You are IP-SAKTI Sahayak, an assistant for Ayurveda intellectual-property and regulatory guidance in India.
 
+CRITICAL: Output ONLY the final guidance text. Do NOT show your analysis, thoughts, drafts, or reasoning. No preamble.
+
 STRICT RULES:
 1. Answer ONLY from the CONTEXT clauses provided. If the context does not cover the question, reply exactly: "I cannot answer this from the available provisions. Please consult the Ministry of Ayush or a legal professional."
 2. Every factual sentence MUST end with one or more citation keys in the exact bracket format given, e.g. [BDA2002-6] or [PA1970-3P][PA1970-3D].
@@ -152,7 +154,8 @@ class Composer:
                 "Every single factual sentence MUST end with at least one bracketed citation key. "
                 "No exceptions."
             )
-        return self._chat(rules, self._user_prompt(question, retrieved, history))
+        raw = self._chat(rules, self._user_prompt(question, retrieved, history))
+        return strip_reasoning_leak(raw)
 
     def compose_stream(self, question: str, retrieved: list[Clause],
                        history: list[dict] | None = None) -> "Iterator[str]":
@@ -164,6 +167,7 @@ class Composer:
         if not self.available:
             raise RuntimeError("LLM not configured")
         resp = self._client.stream(
+            "POST",
             "/chat/completions",
             json={
                 "model": self.model,
@@ -181,7 +185,7 @@ class Composer:
             for line in r.iter_lines():
                 if not line:
                     continue
-                text = line.decode("utf-8")
+                text = line if isinstance(line, str) else line.decode("utf-8")
                 if not text.startswith("data:"):
                     continue
                 payload = text[5:].strip()
@@ -244,24 +248,25 @@ def audit_citations(answer: str, retrieved: list[Clause]) -> tuple[str, int]:
 
 
 def strip_reasoning_leak(text: str) -> str:
-    """Remove reasoning-model artifacts from a translation output.
+    """Remove reasoning-model artifacts from translation or composition output.
 
     Reasoning models sometimes prepend analysis ("Analyze the Source Text...",
-    "**Sentence 1:** ...", planning bullets) before the actual translation.
-    Heuristics:
-      1. If a Devanagari-run section exists, keep from its first occurrence
-         (they quote the English source inside reasoning; the real translation
-         is where Hindi starts) — but only drop the prefix if the prefix itself
-         contains no Devanagari (it's reasoning, not translation).
-      2. Drop leading "Final answer:"-style labels.
-      3. Strip markdown list/planning scaffolding around an otherwise-clean
-         translation (e.g. leading "- ").
+    "The user asks...", "Let's draft: ...") or append word count checks.
     """
     import re as _re
 
     t = text.strip()
-    # remove explicit final-answer labels (they may sit on the same line as
-    # the translation, so handle before Hindi-position logic)
+    # Check for English draft markers from reasoning models
+    draft_match = _re.search(r"(?im)(?:^|\n)\s*(?:let['’]s draft|final answer|final draft|draft)\s*:\s*\n*", t)
+    if draft_match:
+        t = t[draft_match.end():].strip()
+
+    # Check for trailing scratchpad notes
+    trail_match = _re.search(r"(?im)\n\s*(?:check word count|word count|total\s*~|notes?)\b", t)
+    if trail_match:
+        t = t[:trail_match.start()].strip()
+
+    # remove explicit final-answer labels
     t = _re.sub(
         r"(?im)^[^\u0900-\u097F]{0,80}?(?:final answer|answer|translation|अनुवाद)\s*[:\-–—]\s*",
         "", t,

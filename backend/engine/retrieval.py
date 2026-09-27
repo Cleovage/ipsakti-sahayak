@@ -29,7 +29,8 @@ not no how what when where which who whom why can could should would will shall
 may might must have has had it its this that these those my me mine we our us
 you your he she they them their as at by from up about into over after again
 further then once here there all any both each few more most other some such
-only own same so than too very just now also world
+only own same so than too very just now also world get tell need want know give
+please like using use make take thing things stuff
 """.split())
 # Hindi → English legal-domain glossary: applied BEFORE tokenization so
 # Devanagari queries retrieve English clauses by meaning (BM25 has no
@@ -93,9 +94,47 @@ class Clause:
     keywords: list[str] = field(default_factory=list)
     abridged: bool = True
     note: str = ""
+    # Additive provenance/status metadata.  Defaults keep the original JSONL
+    # records loadable without inventing URLs or verification dates.
+    text_status: str = "abridged_demo"
+    authority_level: str = "unknown"
+    source_url: str | None = None
+    source_published_date: str | None = None
+    last_verified_date: str | None = None
+    language_available: list[str] = field(default_factory=lambda: ["en"])
+    related_keys: list[str] = field(default_factory=list)
+    status_note: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Clause":
+        abridged = bool(d.get("abridged", True))
+        text_status = d.get("text_status")
+        if not text_status:
+            # All legacy records are abridged summaries.  For a legacy record
+            # explicitly marked non-abridged, do not guess whether it is
+            # verbatim; retain an honest unknown status instead.
+            text_status = "abridged_demo" if abridged else "unknown"
+
+        language_available = d.get("language_available")
+        if language_available is None:
+            language_available = ["en"]
+        elif isinstance(language_available, str):
+            language_available = [language_available]
+        else:
+            language_available = list(language_available)
+
+        related_keys = d.get("related_keys")
+        if related_keys is None:
+            related_keys = []
+        elif isinstance(related_keys, str):
+            related_keys = [related_keys]
+        else:
+            related_keys = list(related_keys)
+
+        def optional_text(key: str) -> str | None:
+            value = d.get(key)
+            return value if value not in (None, "") else None
+
         return cls(
             cite_key=d["cite_key"],
             jurisdiction=_norm_tag(d.get("jurisdiction", "IN")),
@@ -104,8 +143,16 @@ class Clause:
             title=d.get("title", ""),
             text=d.get("text", ""),
             keywords=list(d.get("keywords", [])),
-            abridged=bool(d.get("abridged", True)),
+            abridged=abridged,
             note=d.get("note", ""),
+            text_status=text_status,
+            authority_level=d.get("authority_level") or "unknown",
+            source_url=optional_text("source_url"),
+            source_published_date=optional_text("source_published_date"),
+            last_verified_date=optional_text("last_verified_date"),
+            language_available=language_available,
+            related_keys=related_keys,
+            status_note=optional_text("status_note"),
         )
 
 
@@ -153,12 +200,11 @@ class BM25Retriever:
                min_score: float = 1.0) -> list[tuple[Clause, float]]:
         """Return (clause, score) pairs above min_score, best first.
 
-        Quality floors (the refusal path depends on an empty result):
+        Quality floors:
           * score >= min_score, AND
-          * at least 2 distinct query tokens matched the clause, OR the score
-            is strong (>= 4.0) — stops two generic-word collisions (e.g.
-            "world" + "final" inside a PCT clause) from surfacing off-topic
-            queries as if they were legal questions.
+          * at least 1 distinct query token matched the clause.
+          * for multi-word queries, requires at least 2 token matches or a strong
+            match score (>= 2.0) to filter generic single-word collisions.
         """
         q = tokenize(query)
         if not q:
@@ -172,10 +218,52 @@ class BM25Retriever:
             if s < min_score:
                 continue
             matched = sum(1 for t in set(q) if t in self.tf[i])
-            if matched >= 2 or s >= 4.2:
+            if matched >= 1:
+                # For multi-token queries, require at least 2 distinct token matches
+                # or a very high score (>= 4.2) to prevent accidental 1-word collisions
+                # (e.g. "final" in "Who won the cricket world cup final?")
+                if len(set(q)) > 1 and matched < 2 and s < 4.2:
+                    continue
                 scored.append((c, s))
         scored.sort(key=lambda x: -x[1])
         return scored[:top_k]
+
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:"
+    r"hi+|hello+|hey+|greetings|namaste+|namaskar+|pranam+|"
+    r"good\s+(?:morning|afternoon|evening|day)|"
+    r"who\s+are\s+you|what\s+is\s+(?:this|ip-sakti|ipsakti)|what\s+can\s+you\s+do|how\s+can\s+you\s+help|"
+    r"help|menu|start|thanks|thank\s+you|dhanyawad|howdy|sup|"
+    r"नमस्ते|प्रणाम|हाय|हेलो|सुप्रभात|आप\s+कौन\s+हैं|मदद|धन्यवाद"
+    r")(?:\s+(?:there|sahayak|bot|ai|assistant|ipsakti|ip-sakti|ji))?[\s\.,!\?]*$",
+    re.IGNORECASE,
+)
+
+
+def is_greeting(query: str) -> bool:
+    """Check if the user input is a greeting or general conversational hello."""
+    return bool(_GREETING_RE.match(query.strip()))
+
+
+GREETING_ANSWER_EN = (
+    "Hello! I am IP-SAKTI Sahayak, your AI guide for Ayurveda intellectual property and regulatory guidance in India. "
+    "Ask me about patents, biodiversity, drug licensing, brands, traditional knowledge, and international filing. "
+    "The indexed records are abridged demo provisions, not complete law. "
+    "For biodiversity or intellectual-property questions, the applicable applicant, resource, registration, and "
+    "commercialisation facts must be checked against current requirements; the demo corpus includes unresolved "
+    "amendment-era wording and does not establish a blanket NBA approval rule. "
+    "This is general guidance from demo provisions, not legal advice."
+)
+
+GREETING_ANSWER_HI = (
+    "नमस्ते! मैं आईपी-शक्ति सहायक (IP-SAKTI Sahayak) हूँ — भारत में आयुर्वेद बौद्धिक संपदा और विनियामक मार्गदर्शन के लिए आपका सहायक। "
+    "आप पेटेंट, जैव विविधता, औषधि लाइसेंस, ब्रांड, पारंपरिक ज्ञान और अंतरराष्ट्रीय फाइलिंग के बारे में पूछ सकते हैं। "
+    "सूचीबद्ध रिकॉर्ड संक्षिप्त डेमो प्रावधान हैं, पूरा कानून नहीं। "
+    "जैव विविधता या बौद्धिक-संपदा प्रश्नों में वर्तमान आवेदक, संसाधन, पंजीकरण और व्यावसायीकरण आवश्यकताओं की जाँच जरूरी है; "
+    "डेमो कॉर्पस में संशोधन-काल की अपुष्ट भाषा है और यह NBA अनुमोदन का कोई सामान्य नियम स्थापित नहीं करता। "
+    "यह डेमो प्रावधानों पर आधारित सामान्य मार्गदर्शन है, कानूनी सलाह नहीं।"
+)
 
 
 def load_clauses(paths: Iterable[Path]) -> list[Clause]:

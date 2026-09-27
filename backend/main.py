@@ -11,11 +11,12 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+import re
 from config import settings
 from engine.composer import (
     Composer,
@@ -23,8 +24,48 @@ from engine.composer import (
     extract_citations,
     normalize_inline_citations,
     split_sentences,
+    strip_reasoning_leak,
 )
-from engine.retrieval import Clause, build_index
+from engine.retrieval import (
+    Clause,
+    GREETING_ANSWER_EN,
+    GREETING_ANSWER_HI,
+    build_index,
+    is_greeting,
+)
+
+
+_METADATA_FIELDS = (
+    "text_status",
+    "authority_level",
+    "source_url",
+    "source_published_date",
+    "last_verified_date",
+    "language_available",
+    "related_keys",
+    "status_note",
+)
+
+
+def _clause_payload(c: Clause) -> dict:
+    """Serialize a clause consistently across every evidence response.
+
+    Metadata is additive.  Known-unknown values remain null/empty rather than
+    being replaced with plausible-looking URLs or dates.
+    """
+    payload = {
+        "cite_key": c.cite_key,
+        "jurisdiction": c.jurisdiction,
+        "source": c.source,
+        "clause_ref": c.clause_ref,
+        "title": c.title,
+        "text": c.text,
+        "note": c.note,
+        "keywords": c.keywords,
+        "abridged": c.abridged,
+    }
+    payload.update({field: getattr(c, field) for field in _METADATA_FIELDS})
+    return payload
 
 app = FastAPI(title="IP-SAKTI Sahayak", version="0.1.0")
 
@@ -160,11 +201,33 @@ def ask(req: AskRequest, request: Request):
                  rid, req.lang, body["mode"], body["latency_ms"])
         return body
 
+    if is_greeting(req.question):
+        is_hi = req.lang == "hi" or bool(re.search(r"[\u0900-\u097F]", req.question))
+        ans_hi = GREETING_ANSWER_HI if is_hi else (composer.translate_hi(GREETING_ANSWER_EN) if (req.lang == "hi" and composer.available) else None)
+        body = {
+            "question": req.question,
+            "lang": req.lang,
+            "mode": "conversational",
+            "answer_en": GREETING_ANSWER_EN,
+            "answer_hi": ans_hi,
+            "citations": [],
+            "dropped_sentences": 0,
+            "cached": False,
+            "latency_ms": int((time.time() - t0) * 1000),
+        }
+        _cache_put(key, body)
+        log.info("ask rid=%s lang=%s mode=conversational latency_ms=%d", rid, req.lang, body["latency_ms"])
+        return body
+
     hits = retriever.search(req.question, top_k=settings.max_clauses_returned)
     retrieved = [c for c, _ in hits]
     if composer.available and retrieved:
         mode = "llm"
         answer_en, dropped = _compose_with_retry(req.question, retrieved, req.history)
+        if not extract_citations(answer_en, retrieved):
+            raw = _answer_from_clauses(retrieved)
+            answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+            mode = "offline-extractive"
     else:
         mode = "offline-extractive"
         raw = _answer_from_clauses(retrieved)
@@ -183,18 +246,7 @@ def ask(req: AskRequest, request: Request):
         "mode": mode,
         "answer_en": answer_en,
         "answer_hi": answer_hi,
-        "citations": [
-            {
-                "cite_key": c.cite_key,
-                "jurisdiction": c.jurisdiction,
-                "source": c.source,
-                "clause_ref": c.clause_ref,
-                "title": c.title,
-                "text": c.text,
-                "note": c.note,
-            }
-            for c in cited
-        ],
+        "citations": [_clause_payload(c) for c in cited],
         "dropped_sentences": dropped,
         "cached": False,
         "latency_ms": int((time.time() - t0) * 1000),
@@ -217,6 +269,31 @@ def ask_stream(req: AskRequest, request: Request):
     if not _rate_allow(request.client.host if request.client else "anon"):
         return JSONResponse({"error": "rate limit exceeded — slow down"}, status_code=429)
 
+    if is_greeting(req.question):
+        def greet_gen():
+            is_hi = req.lang == "hi" or bool(re.search(r"[\u0900-\u097F]", req.question))
+            ans_hi = GREETING_ANSWER_HI if is_hi else (composer.translate_hi(GREETING_ANSWER_EN) if (req.lang == "hi" and composer.available) else None)
+            body = {
+                "question": req.question,
+                "lang": req.lang,
+                "mode": "conversational",
+                "answer_en": GREETING_ANSWER_EN,
+                "answer_hi": ans_hi,
+                "citations": [],
+                "dropped_sentences": 0,
+                "cached": False,
+                "latency_ms": 1,
+            }
+            disp = ans_hi if (req.lang == "hi" and ans_hi) else GREETING_ANSWER_EN
+            yield f'data: {json.dumps({"t": "delta", "v": disp})}\n\n'
+            yield f'data: {json.dumps({"t": "final", **body})}\n\n'
+
+        return StreamingResponse(
+            greet_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     def gen():
         t0 = time.time()
         hits = retriever.search(req.question, top_k=settings.max_clauses_returned)
@@ -237,7 +314,11 @@ def ask_stream(req: AskRequest, request: Request):
             mode = "offline-extractive"
             raw = _answer_from_clauses(retrieved)
             yield f'data: {json.dumps({"t": "delta", "v": raw})}\n\n'
-        answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+        answer_en, dropped = audit_citations(normalize_inline_citations(strip_reasoning_leak(raw)), retrieved)
+        if not extract_citations(answer_en, retrieved) and retrieved:
+            raw = _answer_from_clauses(retrieved)
+            answer_en, dropped = audit_citations(normalize_inline_citations(raw), retrieved)
+            mode = "offline-extractive"
         cited = extract_citations(answer_en, retrieved)
         answer_hi = None
         if req.lang == "hi" and composer.available:
@@ -254,14 +335,7 @@ def ask_stream(req: AskRequest, request: Request):
             "mode": mode,
             "answer_en": answer_en,
             "answer_hi": answer_hi,
-            "citations": [
-                {
-                    "cite_key": c.cite_key, "jurisdiction": c.jurisdiction,
-                    "source": c.source, "clause_ref": c.clause_ref,
-                    "title": c.title, "text": c.text, "note": c.note,
-                }
-                for c in cited
-            ],
+            "citations": [_clause_payload(c) for c in cited],
             "dropped_sentences": dropped,
             "cached": False,
             "latency_ms": int((time.time() - t0) * 1000),
@@ -296,7 +370,35 @@ def health():
 
 @app.get("/corpus")
 def corpus():
+    """Return current index counts plus only metadata known by the records."""
     return {
         "count": len(clauses),
         "sources": sorted({c.source for c in clauses}),
+        "source_records": [
+            {
+                "source": source,
+                "count": sum(c.source == source for c in clauses),
+                "source_url": next((c.source_url for c in clauses if c.source == source and c.source_url), None),
+                "authority_levels": sorted({c.authority_level for c in clauses if c.source == source}),
+                "text_statuses": sorted({c.text_status for c in clauses if c.source == source}),
+                "last_verified_dates": sorted({c.last_verified_date for c in clauses if c.source == source and c.last_verified_date}),
+            }
+            for source in sorted({c.source for c in clauses})
+        ],
+        "jurisdictions": {
+            jurisdiction: sum(c.jurisdiction == jurisdiction for c in clauses)
+            for jurisdiction in sorted({c.jurisdiction for c in clauses})
+        },
+        "text_status": {
+            status: sum(c.text_status == status for c in clauses)
+            for status in sorted({c.text_status for c in clauses})
+        },
     }
+
+
+@app.get("/clauses/{cite_key}")
+def get_clause(cite_key: str):
+    for c in retriever.clauses:
+        if c.cite_key.lower() == cite_key.lower():
+            return _clause_payload(c)
+    raise HTTPException(status_code=404, detail=f"Clause '{cite_key}' not found")
